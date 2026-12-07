@@ -9953,17 +9953,10 @@ function apriFinestraStampa(){
     // non si e' aperto niente, si riprova nel modo normale: il tasto non resta mai muto.
     var A=null; try{ A=(win&amp;&amp;win.AndroidPrint)||window.AndroidPrint; }catch(e){}
     if(A&amp;&amp;typeof A.stampaHtml==='function'&amp;&amp;htmlDoc){
-      var partito=false;
-      var segna=function(){ partito=true; };
-      try{ win.addEventListener('blur',segna); }catch(e){}
-      try{ doc.addEventListener('visibilitychange',segna); }catch(e){}
+      // Il ponte stampa SEMPRE il documento ricevuto: nessuna seconda stampa di riserva
+      // (stampava la schermata dell'app e il PDF salvato usciva bianco).
       var avviato=true;
       try{ avviato=(A.stampaHtml(htmlDoc)!==false); }catch(e){ avviato=false; }
-      setTimeout(function(){
-        try{ win.removeEventListener('blur',segna); }catch(e){}
-        try{ doc.removeEventListener('visibilitychange',segna); }catch(e){}
-        if(!partito) stampaDiScorta();
-      },6000);   // il telefono ci mette qualche secondo ad aprire la stampa
       if(avviato) return;
     }
     stampaDiScorta();
@@ -13992,17 +13985,10 @@ function apriFinestraStampa(){
     // non si e' aperto niente, si riprova nel modo normale: il tasto non resta mai muto.
     var A=null; try{ A=(win&amp;&amp;win.AndroidPrint)||window.AndroidPrint; }catch(e){}
     if(A&amp;&amp;typeof A.stampaHtml==='function'&amp;&amp;htmlDoc){
-      var partito=false;
-      var segna=function(){ partito=true; };
-      try{ win.addEventListener('blur',segna); }catch(e){}
-      try{ doc.addEventListener('visibilitychange',segna); }catch(e){}
+      // Il ponte stampa SEMPRE il documento ricevuto: nessuna seconda stampa di riserva
+      // (stampava la schermata dell'app e il PDF salvato usciva bianco).
       var avviato=true;
       try{ avviato=(A.stampaHtml(htmlDoc)!==false); }catch(e){ avviato=false; }
-      setTimeout(function(){
-        try{ win.removeEventListener('blur',segna); }catch(e){}
-        try{ doc.removeEventListener('visibilitychange',segna); }catch(e){}
-        if(!partito) stampaDiScorta();
-      },6000);   // il telefono ci mette qualche secondo ad aprire la stampa
       if(avviato) return;
     }
     stampaDiScorta();
