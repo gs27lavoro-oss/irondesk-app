@@ -9405,17 +9405,23 @@ var SYNC = (function(){
     if(!configurato()) return Promise.resolve({ok:false, reason:'non configurato'});
     segnaModifiche(chiave);
     return leggiCloud(chiave).then(function(r){
-      if(!r.ok||!r.trovato) return r.ok?{ok:true, trovato:false}:r;
+      if(!r.ok||!r.trovato) return r.ok?{ok:true, trovato:false, daInviare:Array.isArray(leggi(chiave,null))}:r;
+      // quello salvato QUI mentre si aspettava il cloud prende l'ora adesso: senza, perdeva contro la copia
+      // del cloud e la modifica non arrivava mai all'altro dispositivo
+      segnaModifiche(chiave);
       var loc=leggi(chiave,null);
       var fusi=unisciDati(loc, r.dati, chiave);
+      var daInviare=false;
       if(fusi!==null&amp;&amp;fusi!==undefined){
+        // qui c'e' qualcosa che il cloud non ha (salvato senza rete, o piu' recente): va rimandato su
+        if(Array.isArray(fusi)) daInviare = stabile(calcolaImpronte(fusi))!==stabile(calcolaImpronte(Array.isArray(r.dati)?r.dati:[]));
         var cambiato = Array.isArray(fusi) ? stabile(calcolaImpronte(loc))!==stabile(calcolaImpronte(fusi)) : stabile(loc)!==stabile(fusi);
         localStorage.setItem(chiave, JSON.stringify(fusi)); if(Array.isArray(fusi)) fotografa(chiave, fusi);
         // chi tiene i dati in memoria (es. il Resoconto) li deve ricaricare, altrimenti al prossimo salvataggio
         // riscriverebbe la copia vecchia e farebbe sparire quello arrivato dagli altri dispositivi
         if(cambiato){ try{ window.dispatchEvent(new CustomEvent('sync-dati',{detail:{chiave:chiave}})); }catch(e){} }
       }
-      return {ok:true, trovato:true, aggiornato_il:r.aggiornato_il, unito:Array.isArray(fusi)};
+      return {ok:true, trovato:true, aggiornato_il:r.aggiornato_il, unito:Array.isArray(fusi), daInviare:daInviare};
     }).catch(function(e){ return {ok:false, error:String(e)}; });
   }
 
@@ -9445,6 +9451,43 @@ var SYNC = (function(){
     return sincronizzaCancellati().then(function(){ return Promise.all(CHIAVI.map(pullChiave)); });
   }
 
+  // Controllo continuo (dal 08/12/2026): prima le modifiche dell'altro dispositivo arrivavano SOLO riaprendo
+  // il programma. Ora, a programma aperto, ogni 45 secondi e ogni volta che torni sull'app si scaricano gli
+  // elenchi (preventivi, lavori, clienti...) cambiati altrove e si rimanda su quello che qui non era ancora salito.
+  // Impostazioni e contatori NON si toccano qui (restano come prima: all'avvio e al salvataggio).
+  var inGiro=null;
+  function aggiornaElenchi(){
+    if(!configurato()) return Promise.resolve([]);
+    if(inGiro) return inGiro;
+    var elenchi=CHIAVI.filter(function(ch){ var v=leggi(ch,null); return v===null || Array.isArray(v); });
+    elenchi.forEach(segnaModifiche);
+    inGiro=sincronizzaCancellati().then(function(){
+      return Promise.all(elenchi.map(function(ch){
+        return pullChiave(ch).then(function(r){
+          if(!r||!r.ok||!r.daInviare) return r;
+          return spedisci(ch, leggi(ch,null));
+        });
+      }));
+    }).then(function(res){ inGiro=null; return res; }, function(e){ inGiro=null; return [{ok:false, error:String(e)}]; });
+    return inGiro;
+  }
+  var inAscolto=false;
+  function ascolta(ogniMs){
+    if(inAscolto) return; inAscolto=true;
+    var ultimo=Date.now();
+    function giro(forza){
+      if(!configurato()||localStorage.getItem('sync_auto')==='0') return;
+      if(document.visibilityState==='hidden') return;
+      var t=Date.now(); if(!forza &amp;&amp; t-ultimo<5000) return;
+      ultimo=t; aggiornaElenchi();
+    }
+    document.addEventListener('visibilitychange', function(){ if(document.visibilityState==='visible') giro(false); });
+    window.addEventListener('focus', function(){ giro(false); });
+    window.addEventListener('pageshow', function(){ giro(false); });
+    window.addEventListener('online', function(){ giro(true); });
+    setInterval(function(){ giro(true); }, ogniMs||45000);
+  }
+
   // Test connessione
   function testConnessione(){
     if(!configurato()) return Promise.resolve({ok:false, msg:'Inserisci URL e chiave'});
@@ -9465,6 +9508,7 @@ var SYNC = (function(){
     pushChiave:pushChiave, pullChiave:pullChiave,
     pushTutto:pushTutto, pullTutto:pullTutto,
     sincronizzaCancellati:sincronizzaCancellati, segnaModifiche:segnaModifiche, unisciDati:unisciDati,
+    aggiornaElenchi:aggiornaElenchi, ascolta:ascolta,
     testConnessione:testConnessione
   };
 })();
@@ -12885,7 +12929,18 @@ window.addEventListener(&quot;DOMContentLoaded&quot;,()=>{
   buildAnteprimaChips();
   ricalcolaListino();
   caricaConfigSync();
-  autoSyncAvvio();
+  // all'avvio si allinea col cloud, poi resta in ascolto delle modifiche fatte sull'altro dispositivo
+  Promise.resolve(autoSyncAvvio()).then(function(){ SYNC.ascolta(); }, function(){ SYNC.ascolta(); });
+});
+// Arrivati dati da un altro dispositivo: si aggiornano subito le liste a video
+window.addEventListener(&quot;sync-dati&quot;,function(e){
+  var ch=e&amp;&amp;e.detail&amp;&amp;e.detail.chiave;
+  if(ch===&quot;ferroCalcArchivio&quot;){ try{ renderArchivio(); }catch(err){} }
+  if(ch===&quot;fc_magazzino&quot;){
+    // non si ridisegna mentre si sta scrivendo in un campo del magazzino
+    var a=document.activeElement; if(a&amp;&amp;/^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return;
+    try{ renderMagazzino(); }catch(err){}
+  }
 });
 </script></body></html>
 "></iframe>
@@ -13320,17 +13375,23 @@ var SYNC = (function(){
     if(!configurato()) return Promise.resolve({ok:false, reason:'non configurato'});
     segnaModifiche(chiave);
     return leggiCloud(chiave).then(function(r){
-      if(!r.ok||!r.trovato) return r.ok?{ok:true, trovato:false}:r;
+      if(!r.ok||!r.trovato) return r.ok?{ok:true, trovato:false, daInviare:Array.isArray(leggi(chiave,null))}:r;
+      // quello salvato QUI mentre si aspettava il cloud prende l'ora adesso: senza, perdeva contro la copia
+      // del cloud e la modifica non arrivava mai all'altro dispositivo
+      segnaModifiche(chiave);
       var loc=leggi(chiave,null);
       var fusi=unisciDati(loc, r.dati, chiave);
+      var daInviare=false;
       if(fusi!==null&amp;&amp;fusi!==undefined){
+        // qui c'e' qualcosa che il cloud non ha (salvato senza rete, o piu' recente): va rimandato su
+        if(Array.isArray(fusi)) daInviare = stabile(calcolaImpronte(fusi))!==stabile(calcolaImpronte(Array.isArray(r.dati)?r.dati:[]));
         var cambiato = Array.isArray(fusi) ? stabile(calcolaImpronte(loc))!==stabile(calcolaImpronte(fusi)) : stabile(loc)!==stabile(fusi);
         localStorage.setItem(chiave, JSON.stringify(fusi)); if(Array.isArray(fusi)) fotografa(chiave, fusi);
         // chi tiene i dati in memoria (es. il Resoconto) li deve ricaricare, altrimenti al prossimo salvataggio
         // riscriverebbe la copia vecchia e farebbe sparire quello arrivato dagli altri dispositivi
         if(cambiato){ try{ window.dispatchEvent(new CustomEvent('sync-dati',{detail:{chiave:chiave}})); }catch(e){} }
       }
-      return {ok:true, trovato:true, aggiornato_il:r.aggiornato_il, unito:Array.isArray(fusi)};
+      return {ok:true, trovato:true, aggiornato_il:r.aggiornato_il, unito:Array.isArray(fusi), daInviare:daInviare};
     }).catch(function(e){ return {ok:false, error:String(e)}; });
   }
 
@@ -13360,6 +13421,43 @@ var SYNC = (function(){
     return sincronizzaCancellati().then(function(){ return Promise.all(CHIAVI.map(pullChiave)); });
   }
 
+  // Controllo continuo (dal 08/12/2026): prima le modifiche dell'altro dispositivo arrivavano SOLO riaprendo
+  // il programma. Ora, a programma aperto, ogni 45 secondi e ogni volta che torni sull'app si scaricano gli
+  // elenchi (preventivi, lavori, clienti...) cambiati altrove e si rimanda su quello che qui non era ancora salito.
+  // Impostazioni e contatori NON si toccano qui (restano come prima: all'avvio e al salvataggio).
+  var inGiro=null;
+  function aggiornaElenchi(){
+    if(!configurato()) return Promise.resolve([]);
+    if(inGiro) return inGiro;
+    var elenchi=CHIAVI.filter(function(ch){ var v=leggi(ch,null); return v===null || Array.isArray(v); });
+    elenchi.forEach(segnaModifiche);
+    inGiro=sincronizzaCancellati().then(function(){
+      return Promise.all(elenchi.map(function(ch){
+        return pullChiave(ch).then(function(r){
+          if(!r||!r.ok||!r.daInviare) return r;
+          return spedisci(ch, leggi(ch,null));
+        });
+      }));
+    }).then(function(res){ inGiro=null; return res; }, function(e){ inGiro=null; return [{ok:false, error:String(e)}]; });
+    return inGiro;
+  }
+  var inAscolto=false;
+  function ascolta(ogniMs){
+    if(inAscolto) return; inAscolto=true;
+    var ultimo=Date.now();
+    function giro(forza){
+      if(!configurato()||localStorage.getItem('sync_auto')==='0') return;
+      if(document.visibilityState==='hidden') return;
+      var t=Date.now(); if(!forza &amp;&amp; t-ultimo<5000) return;
+      ultimo=t; aggiornaElenchi();
+    }
+    document.addEventListener('visibilitychange', function(){ if(document.visibilityState==='visible') giro(false); });
+    window.addEventListener('focus', function(){ giro(false); });
+    window.addEventListener('pageshow', function(){ giro(false); });
+    window.addEventListener('online', function(){ giro(true); });
+    setInterval(function(){ giro(true); }, ogniMs||45000);
+  }
+
   // Test connessione
   function testConnessione(){
     if(!configurato()) return Promise.resolve({ok:false, msg:'Inserisci URL e chiave'});
@@ -13380,6 +13478,7 @@ var SYNC = (function(){
     pushChiave:pushChiave, pullChiave:pullChiave,
     pushTutto:pushTutto, pullTutto:pullTutto,
     sincronizzaCancellati:sincronizzaCancellati, segnaModifiche:segnaModifiche, unisciDati:unisciDati,
+    aggiornaElenchi:aggiornaElenchi, ascolta:ascolta,
     testConnessione:testConnessione
   };
 })();
@@ -14333,10 +14432,17 @@ function autoSyncSalva(){
   if(!SYNC.configurato()||localStorage.getItem('sync_auto')==='0')return Promise.resolve([]);
   return SYNC.pushTutto();
 }
+// Arrivati preventivi o clienti da un altro dispositivo: si aggiornano subito le liste a video
+window.addEventListener(&quot;sync-dati&quot;,function(e){
+  var ch=e&amp;&amp;e.detail&amp;&amp;e.detail.chiave;
+  if(ch===&quot;prevArch&quot;){ try{ renderArchivio(); }catch(err){} }
+  if(ch===&quot;idu_clienti&quot;){ try{ renderDatalistClienti(); }catch(err){} try{ renderRubrica(); }catch(err){} }
+});
 
 window.addEventListener(&quot;DOMContentLoaded&quot;,()=>{
   caricaConfigSync();
-  autoSyncAvvio();
+  // all'avvio si allinea col cloud, poi resta in ascolto delle modifiche fatte sull'altro dispositivo
+  Promise.resolve(autoSyncAvvio()).then(function(){ SYNC.ascolta(); }, function(){ SYNC.ascolta(); });
 
   $(&quot;prev-data&quot;).value=new Date().toISOString().split(&quot;T&quot;)[0];
   caricaCfg();
@@ -14690,17 +14796,23 @@ var SYNC = (function(){
     if(!configurato()) return Promise.resolve({ok:false, reason:'non configurato'});
     segnaModifiche(chiave);
     return leggiCloud(chiave).then(function(r){
-      if(!r.ok||!r.trovato) return r.ok?{ok:true, trovato:false}:r;
+      if(!r.ok||!r.trovato) return r.ok?{ok:true, trovato:false, daInviare:Array.isArray(leggi(chiave,null))}:r;
+      // quello salvato QUI mentre si aspettava il cloud prende l'ora adesso: senza, perdeva contro la copia
+      // del cloud e la modifica non arrivava mai all'altro dispositivo
+      segnaModifiche(chiave);
       var loc=leggi(chiave,null);
       var fusi=unisciDati(loc, r.dati, chiave);
+      var daInviare=false;
       if(fusi!==null&amp;&amp;fusi!==undefined){
+        // qui c'e' qualcosa che il cloud non ha (salvato senza rete, o piu' recente): va rimandato su
+        if(Array.isArray(fusi)) daInviare = stabile(calcolaImpronte(fusi))!==stabile(calcolaImpronte(Array.isArray(r.dati)?r.dati:[]));
         var cambiato = Array.isArray(fusi) ? stabile(calcolaImpronte(loc))!==stabile(calcolaImpronte(fusi)) : stabile(loc)!==stabile(fusi);
         localStorage.setItem(chiave, JSON.stringify(fusi)); if(Array.isArray(fusi)) fotografa(chiave, fusi);
         // chi tiene i dati in memoria (es. il Resoconto) li deve ricaricare, altrimenti al prossimo salvataggio
         // riscriverebbe la copia vecchia e farebbe sparire quello arrivato dagli altri dispositivi
         if(cambiato){ try{ window.dispatchEvent(new CustomEvent('sync-dati',{detail:{chiave:chiave}})); }catch(e){} }
       }
-      return {ok:true, trovato:true, aggiornato_il:r.aggiornato_il, unito:Array.isArray(fusi)};
+      return {ok:true, trovato:true, aggiornato_il:r.aggiornato_il, unito:Array.isArray(fusi), daInviare:daInviare};
     }).catch(function(e){ return {ok:false, error:String(e)}; });
   }
 
@@ -14730,6 +14842,43 @@ var SYNC = (function(){
     return sincronizzaCancellati().then(function(){ return Promise.all(CHIAVI.map(pullChiave)); });
   }
 
+  // Controllo continuo (dal 08/12/2026): prima le modifiche dell'altro dispositivo arrivavano SOLO riaprendo
+  // il programma. Ora, a programma aperto, ogni 45 secondi e ogni volta che torni sull'app si scaricano gli
+  // elenchi (preventivi, lavori, clienti...) cambiati altrove e si rimanda su quello che qui non era ancora salito.
+  // Impostazioni e contatori NON si toccano qui (restano come prima: all'avvio e al salvataggio).
+  var inGiro=null;
+  function aggiornaElenchi(){
+    if(!configurato()) return Promise.resolve([]);
+    if(inGiro) return inGiro;
+    var elenchi=CHIAVI.filter(function(ch){ var v=leggi(ch,null); return v===null || Array.isArray(v); });
+    elenchi.forEach(segnaModifiche);
+    inGiro=sincronizzaCancellati().then(function(){
+      return Promise.all(elenchi.map(function(ch){
+        return pullChiave(ch).then(function(r){
+          if(!r||!r.ok||!r.daInviare) return r;
+          return spedisci(ch, leggi(ch,null));
+        });
+      }));
+    }).then(function(res){ inGiro=null; return res; }, function(e){ inGiro=null; return [{ok:false, error:String(e)}]; });
+    return inGiro;
+  }
+  var inAscolto=false;
+  function ascolta(ogniMs){
+    if(inAscolto) return; inAscolto=true;
+    var ultimo=Date.now();
+    function giro(forza){
+      if(!configurato()||localStorage.getItem('sync_auto')==='0') return;
+      if(document.visibilityState==='hidden') return;
+      var t=Date.now(); if(!forza &amp;&amp; t-ultimo<5000) return;
+      ultimo=t; aggiornaElenchi();
+    }
+    document.addEventListener('visibilitychange', function(){ if(document.visibilityState==='visible') giro(false); });
+    window.addEventListener('focus', function(){ giro(false); });
+    window.addEventListener('pageshow', function(){ giro(false); });
+    window.addEventListener('online', function(){ giro(true); });
+    setInterval(function(){ giro(true); }, ogniMs||45000);
+  }
+
   // Test connessione
   function testConnessione(){
     if(!configurato()) return Promise.resolve({ok:false, msg:'Inserisci URL e chiave'});
@@ -14750,6 +14899,7 @@ var SYNC = (function(){
     pushChiave:pushChiave, pullChiave:pullChiave,
     pushTutto:pushTutto, pullTutto:pullTutto,
     sincronizzaCancellati:sincronizzaCancellati, segnaModifiche:segnaModifiche, unisciDati:unisciDati,
+    aggiornaElenchi:aggiornaElenchi, ascolta:ascolta,
     testConnessione:testConnessione
   };
 })();
@@ -15190,6 +15340,8 @@ window.addEventListener('DOMContentLoaded',()=>{
   // Prima termina lo scaricamento cloud, poi inizializza i dati locali. In questo modo
   // un dispositivo appena installato non può caricare gli esempi e sovrascrivere il cloud.
   Promise.resolve(autoSyncAvvio()).then(function(){
+  // da qui in poi resta in ascolto delle modifiche fatte sull'altro dispositivo
+  try{ SYNC.ascolta(); }catch(e){}
   renderDatalistClientiRL();
   // Controlla se PREV ha inviato un preventivo accettato (subito e dopo 1s)
   controllaImportPrev();
@@ -15563,6 +15715,16 @@ function iduRestore(input){
     window.addEventListener("online",function(){
       if(configurato()&&auto()){ sincronizza("idu_agenda"); sincronizza("idu_sopralluoghi"); }
     });
+    // a programma aperto: tornando sull'app e ogni minuto si prendono le modifiche fatte sull'altro dispositivo
+    var giroUltimo=Date.now();
+    var giro=function(forza){
+      if(!configurato()||!auto()||document.visibilityState==="hidden") return;
+      var t=Date.now(); if(!forza && t-giroUltimo<5000) return; giroUltimo=t;
+      sincronizza("idu_agenda"); sincronizza("idu_sopralluoghi");
+    };
+    document.addEventListener("visibilitychange",function(){ if(document.visibilityState==="visible") giro(false); });
+    window.addEventListener("focus",function(){ giro(false); });
+    setInterval(function(){ giro(true); },60000);
   }catch(e){}
 })();
 /*IRONDESK-CLOUD-END*/
