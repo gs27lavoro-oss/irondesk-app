@@ -609,6 +609,25 @@ textarea:focus{border-color:var(--acc)}
     <h2>📂 Programmi salvati</h2>
     <div id="arcList"></div>
   </div>
+  <div class="card">
+    <h2>☁️ Sincronizzazione cloud</h2>
+    <p class="muted">Stessi dati su telefono e PC: usa lo stesso progetto Supabase di IronDesk (tabella <b>ironcoach_sync</b>). Senza internet l'app funziona normalmente e si allinea appena torna la rete. Vince sempre la modifica più recente.</p>
+    <label>URL Supabase</label>
+    <input id="icsUrlIn" placeholder="https://xxxx.supabase.co" autocomplete="off" spellcheck="false">
+    <label>Chiave anon / publishable</label>
+    <input id="icsKeyIn" placeholder="sb_publishable_… oppure eyJ…" autocomplete="off" spellcheck="false">
+    <button class="btn" id="icsSalva">💾 Salva e sincronizza</button>
+    <button class="btn sec" id="icsOra" style="margin-top:10px">🔄 Sincronizza adesso</button>
+    <div class="small" id="icsStato" style="margin-top:8px"></div>
+  </div>
+  <div class="card">
+    <h2>🗄️ Backup manuale</h2>
+    <p class="muted">Tutti gli utenti, programmi, diete, pesate e archivio in un unico file JSON da tenere al sicuro (Drive, email…).</p>
+    <button class="btn sec" id="icsExport">📤 Esporta tutti i dati (JSON)</button>
+    <button class="btn sec" id="icsImport" style="margin-top:10px">📥 Importa da un backup JSON</button>
+    <input type="file" id="icsFile" accept="application/json,.json" class="hide">
+    <div class="small" style="margin-top:12px;opacity:.7">IronCoach versione <span id="icVer"></span></div>
+  </div>
 </section>
 
 <!-- ============ COACH ASSISTENTE ============ -->
@@ -2367,23 +2386,194 @@ function coachReply(raw){
  return 'Posso aiutarti a:\n• Spiegarti il percorso dell\'anno — es. «che fasi ho nei prossimi mesi»\n• Dirti quando tocca la pesata e cosa ho corretto — es. «come vado»\n• Cambiare un esercizio nella scheda — es. «cambia lo squat» (la aggiorno davvero)\n• Sostituire un cibo — es. «oggi non posso mangiare il pollo»\n• Dirti proteine, carboidrati, grassi, calorie e acqua.\nScrivimi pure con parole tue.';
 }
 
+/* ---------- Sincronizzazione cloud (Supabase) — dalla 1.1.0 ----------
+   Stesso progetto Supabase di IronDesk (chiavi sync_supabase_url / sync_supabase_key), tabella ironcoach_sync
+   (chiave text PK, dati jsonb, aggiornato_il timestamptz). Ogni chiave localStorage = una riga.
+   aggiornato_il = ora dell'ULTIMA MODIFICA (non dell'invio). Regola: vince sempre la modifica più recente,
+   una copia locale più vecchia non sovrascrive MAI il cloud (prima di inviare si rilegge l'ora sul cloud). */
+const IC_VERSION='1.1.0';
+const ICS_TAB='ironcoach_sync', ICS_META='ironcoach_sync_meta', ICS_BAK='ironcoach_sync_bak';
+function icsChiaveOk(k){return typeof k==='string'&&/^ironcoach_(users_v1|archive_v1|v1|u_[A-Za-z0-9_-]+)$/.test(k);}
+function icsUrl(){return (localStorage.getItem('sync_supabase_url')||'').trim().replace(/\/rest\/v1\/?$/i,'').replace(/\/+$/,'');}
+function icsKey(){return (localStorage.getItem('sync_supabase_key')||'').trim();}
+function icsAttivo(){return !!(icsUrl()&&icsKey());}
+function icsHeaders(extra){const k=icsKey(); const h=Object.assign({apikey:k,'Content-Type':'application/json'},extra||{}); if(k.indexOf('sb_')!==0)h.Authorization='Bearer '+k; return h;}
+function icsMeta(){try{return JSON.parse(localStorage.getItem(ICS_META))||{}}catch(e){return {}}}
+function icsSetMeta(m){try{localStorage.setItem(ICS_META,JSON.stringify(m))}catch(e){}}
+function icsStabile(v){ // stesso contenuto = stesso testo, qualunque ordine dei campi (jsonb li riordina)
+ if(v===null||typeof v!=='object') return JSON.stringify(v);
+ if(Array.isArray(v)) return '['+v.map(icsStabile).join(',')+']';
+ return '{'+Object.keys(v).sort().filter(k=>v[k]!==undefined).map(k=>JSON.stringify(k)+':'+icsStabile(v[k])).join(',')+'}';
+}
+let icsTimer=null, icsBusy=false, icsUltimo=0;
+/* da chiamare dopo OGNI scrittura o cancellazione locale di una chiave sincronizzata */
+function icSegna(k){
+ if(!icsChiaveOk(k))return;
+ const m=icsMeta(); const t=Math.max(Date.now(),((m[k]&&m[k].mod)||0)+1);
+ m[k]={mod:t,dirty:1}; icsSetMeta(m);
+ icsProgramma();
+}
+function icsProgramma(ms){ if(!icsAttivo())return; clearTimeout(icsTimer); icsTimer=setTimeout(()=>{icsInvia();},ms==null?1500:ms); }
+function icsStato(txt,ok){ const e=document.getElementById('icsStato'); if(e){ e.textContent=txt; e.style.color=ok===false?'#ff6b6b':(ok?'#4cd964':''); } }
+async function icsErrore(r){ let t=''; try{t=await r.text(); const j=JSON.parse(t); t=j.message||j.hint||t;}catch(e){} return 'errore '+r.status+(t?' — '+t:''); }
+/* copia di sicurezza (non sincronizzata) del valore locale che il cloud sta per sostituire */
+function icsBackup(k,valore){ try{ const b=JSON.parse(localStorage.getItem(ICS_BAK)||'{}'); b[k]={quando:new Date().toISOString(),valore}; localStorage.setItem(ICS_BAK,JSON.stringify(b)); }catch(e){} }
+/* scrive in locale il valore arrivato dal cloud; true se è cambiato qualcosa */
+function icsApplica(k,dati){
+ const prima=localStorage.getItem(k);
+ if(dati==null){ if(prima==null) return false; icsBackup(k,prima); try{localStorage.removeItem(k);}catch(e){} return true; }
+ let nuovo=dati;
+ if(k===USRK&&prima){ // l'utente selezionato resta quello scelto su questo dispositivo
+   try{ const old=JSON.parse(prima); if(old&&old.cur&&Array.isArray(dati.list)&&dati.list.some(u=>u.id===old.cur)) nuovo=Object.assign({},dati,{cur:old.cur}); }catch(e){}
+ }
+ if(prima!=null){ try{ if(icsStabile(JSON.parse(prima))===icsStabile(nuovo)) return false; }catch(e){} icsBackup(k,prima); }
+ try{ localStorage.setItem(k,JSON.stringify(nuovo)); }catch(e){ return false; }
+ return true;
+}
+function icsValoreLocale(k){ const v=localStorage.getItem(k); if(v==null) return null; try{return JSON.parse(v);}catch(e){return v;} }
+/* ricarica utenti e stato dopo che il cloud ha cambiato qualcosa */
+function icsRicarica(){
+ try{ USERS=loadUsersMeta(); state=loadUserState(USERS.cur); applyUser(); const a=document.getElementById('tab-archivio'); if(a&&!a.classList.contains('hide')) renderArchive(); }catch(e){}
+}
+/* invia le chiavi modificate qui; se sul cloud c'è una versione più recente, prende quella e NON invia */
+async function icsInvia(uscita){
+ if(!icsAttivo()) return {ok:false};
+ if(icsBusy){ icsProgramma(2000); return {ok:false}; }
+ const sporche=Object.keys(icsMeta()).filter(k=>icsChiaveOk(k)&&icsMeta()[k].dirty);
+ if(!sporche.length) return {ok:true,inviati:0};
+ if(navigator.onLine===false){ icsStato('📴 Offline: '+sporche.length+' modifiche in attesa, partono appena torna la rete.'); return {ok:false}; }
+ icsBusy=true; let inviati=0, presi=0, errore='';
+ try{
+   const lista=sporche.map(k=>'"'+k+'"').join(',');
+   const r=await fetch(icsUrl()+'/rest/v1/'+ICS_TAB+'?select=chiave,dati,aggiornato_il&chiave=in.('+encodeURIComponent(lista)+')',{headers:icsHeaders(),cache:'no-store'});
+   if(!r.ok) throw new Error(await icsErrore(r));
+   const cloud={}; (await r.json()).forEach(x=>{cloud[x.chiave]=x;});
+   for(const k of sporche){
+     const loc=icsMeta()[k]; if(!loc||!loc.dirty) continue;
+     const c=cloud[k], tc=c?(Date.parse(c.aggiornato_il)||0):0;
+     if(c&&tc>loc.mod){ // il cloud è più recente: niente sovrascrittura, vince il cloud
+       if(icsApplica(k,c.dati)) presi++;
+       const m=icsMeta(); m[k]={mod:tc,dirty:0}; icsSetMeta(m); continue;
+     }
+     if(c&&tc===loc.mod){ const m=icsMeta(); if(m[k]&&m[k].mod===loc.mod){m[k].dirty=0; icsSetMeta(m);} continue; }
+     const body=JSON.stringify([{chiave:k,dati:icsValoreLocale(k),aggiornato_il:new Date(loc.mod).toISOString()}]);
+     const opz={method:'POST',headers:icsHeaders({Prefer:'resolution=merge-duplicates,return=minimal'}),body};
+     if(uscita&&body.length<60000) opz.keepalive=true; // keepalive regge al massimo 64 KB
+     const p=await fetch(icsUrl()+'/rest/v1/'+ICS_TAB+'?on_conflict=chiave',opz);
+     if(!p.ok){ errore=await icsErrore(p); continue; }
+     inviati++;
+     const m=icsMeta(); if(m[k]&&m[k].mod===loc.mod){ m[k].dirty=0; icsSetMeta(m); } // se nel frattempo è cambiata, resta da inviare
+   }
+ }catch(e){ errore=String(e&&e.message||e); }
+ finally{ icsBusy=false; }
+ if(presi) icsRicarica();
+ const resto=Object.keys(icsMeta()).filter(k=>icsChiaveOk(k)&&icsMeta()[k].dirty).length;
+ if(errore) icsStato('⚠️ Sincronizzazione non riuscita ('+errore+'). Riprovo da solo, i dati restano salvati qui.',false);
+ else icsStato('☁️ Sincronizzato alle '+new Date().toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'})+(presi?' · '+presi+' aggiornamenti presi dal cloud':''),true);
+ if(resto&&!errore) icsProgramma(1500);
+ return {ok:!errore,inviati,presi};
+}
+/* allineamento completo: scarica tutto, prende solo ciò che è più recente, poi invia ciò che qui è più recente */
+async function icsSincronizza(){
+ if(!icsAttivo()){ icsStato('Sincronizzazione spenta: inserisci URL e chiave Supabase.'); return {ok:false}; }
+ if(navigator.onLine===false){ icsStato('📴 Offline: l\'app funziona normalmente, sincronizzo appena torna la rete.'); return {ok:false}; }
+ if(icsBusy) return {ok:false};
+ icsBusy=true; icsUltimo=Date.now(); let presi=0;
+ icsStato('🔄 Sincronizzazione in corso…');
+ try{
+   const r=await fetch(icsUrl()+'/rest/v1/'+ICS_TAB+'?select=chiave,dati,aggiornato_il',{headers:icsHeaders(),cache:'no-store'});
+   if(!r.ok) throw new Error(await icsErrore(r));
+   const rows=await r.json(); const m=icsMeta(); const visti={};
+   rows.forEach(row=>{
+     const k=row.chiave; if(!icsChiaveOk(k)) return; visti[k]=1;
+     const tc=Date.parse(row.aggiornato_il)||0, loc=m[k]||{mod:0,dirty:0};
+     if(tc>(loc.mod||0)){ if(icsApplica(k,row.dati)) presi++; m[k]={mod:tc,dirty:0}; }   // cloud più recente
+     else if(tc<(loc.mod||0)){ m[k]={mod:loc.mod,dirty:1}; }                                   // qui più recente
+     else m[k]={mod:tc,dirty:0};
+   });
+   for(let i=0;i<localStorage.length;i++){ // chiavi che il cloud non ha ancora
+     const k=localStorage.key(i); if(!icsChiaveOk(k)||visti[k]) continue;
+     m[k]={mod:(m[k]&&m[k].mod)||Date.now(),dirty:1};
+   }
+   icsSetMeta(m);
+ }catch(e){ icsBusy=false; icsStato('⚠️ Sincronizzazione non riuscita ('+String(e&&e.message||e)+'). L\'app funziona lo stesso, riprovo più tardi.',false); return {ok:false}; }
+ icsBusy=false;
+ if(presi) icsRicarica();
+ const res=await icsInvia();
+ return {ok:res.ok!==false,presi:presi+(res.presi||0),inviati:res.inviati||0};
+}
+/* ---------- Backup manuale JSON ---------- */
+function icsRaccogli(){ const d={}; for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(icsChiaveOk(k)) d[k]=icsValoreLocale(k); } return d; }
+async function icsExport(){
+ const txt=JSON.stringify({app:'IronCoach',versione:IC_VERSION,esportato_il:new Date().toISOString(),dati:icsRaccogli()},null,1);
+ const fname='IronCoach-backup-'+new Date().toISOString().slice(0,10)+'.json';
+ const C=window.Capacitor;
+ if(C&&C.isNativePlatform&&C.isNativePlatform()&&C.Plugins&&C.Plugins.Filesystem&&C.Plugins.Share){
+   try{ const w=await C.Plugins.Filesystem.writeFile({path:fname,data:txt,directory:'CACHE',encoding:'utf8'});
+        await C.Plugins.Share.share({title:fname,url:w.uri,dialogTitle:'Salva il backup (Drive, email…)'}); return; }
+   catch(e){ if(/cancel/i.test(String(e&&e.message||e))) return; }
+ }
+ try{ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([txt],{type:'application/json'})); a.download=fname; document.body.appendChild(a); a.click(); a.remove(); }
+ catch(e){ alert('Esportazione non riuscita su questo dispositivo.'); }
+}
+function icsImportTesto(txt){
+ let o; try{ o=JSON.parse(txt); }catch(e){ alert('Il file non è un backup valido (JSON illeggibile).'); return false; }
+ const d=o&&o.dati; if(!o||o.app!=='IronCoach'||!d||typeof d!=='object'){ alert('Il file non è un backup di IronCoach.'); return false; }
+ const chiavi=Object.keys(d).filter(icsChiaveOk);
+ if(!chiavi.length){ alert('Il backup non contiene dati.'); return false; }
+ if(!confirm('Importo il backup del '+String(o.esportato_il||'').slice(0,10)+' ('+chiavi.length+' blocchi di dati)?\nUtenti, programmi e archivio di questo dispositivo verranno sostituiti da quelli del file.')) return false;
+ chiavi.forEach(k=>{ const prima=localStorage.getItem(k); if(prima!=null) icsBackup(k,prima); try{ localStorage.setItem(k,JSON.stringify(d[k])); }catch(e){} icSegna(k); });
+ icsRicarica(); alert('Backup importato ✅');
+ return true;
+}
+function icsInitUI(){
+ const u=document.getElementById('icsUrlIn'), k=document.getElementById('icsKeyIn'), v=document.getElementById('icVer');
+ if(v) v.textContent=IC_VERSION;
+ if(u) u.value=icsUrl(); if(k) k.value=icsKey();
+ document.getElementById('icsSalva').onclick=()=>{
+   const url=u.value.trim().replace(/\/rest\/v1\/?$/i,'').replace(/\/+$/,''), key=k.value.trim();
+   if((url||key)&&!/^https:\/\/.+/i.test(url)){ alert('L\'URL deve iniziare con https:// (es. https://xxxx.supabase.co).'); return; }
+   localStorage.setItem('sync_supabase_url',url); localStorage.setItem('sync_supabase_key',key);
+   if(!url||!key){ icsStato('Sincronizzazione spenta.'); return; }
+   icsSincronizza();
+ };
+ document.getElementById('icsOra').onclick=()=>icsSincronizza();
+ document.getElementById('icsExport').onclick=icsExport;
+ const f=document.getElementById('icsFile');
+ document.getElementById('icsImport').onclick=()=>{ f.value=''; f.click(); };
+ f.onchange=()=>{ const file=f.files&&f.files[0]; if(!file) return; const rd=new FileReader(); rd.onload=()=>icsImportTesto(String(rd.result||'')); rd.readAsText(file); };
+ icsStato(icsAttivo()?'':'Sincronizzazione spenta: inserisci URL e chiave Supabase (gli stessi di IronDesk).');
+}
+function icsAvvio(){
+ icsInitUI();
+ if(icsAttivo()) icsSincronizza();
+ window.addEventListener('online',()=>icsSincronizza());
+ document.addEventListener('visibilitychange',()=>{
+   if(!icsAttivo()) return;
+   if(document.visibilityState==='hidden'){ clearTimeout(icsTimer); icsInvia(true); }
+   else if(Date.now()-icsUltimo>30000) icsSincronizza();
+ });
+ window.addEventListener('pagehide',()=>{ if(icsAttivo()){ clearTimeout(icsTimer); icsInvia(true); } });
+ setInterval(()=>{ if(icsAttivo()&&navigator.onLine!==false&&!icsBusy&&Object.values(icsMeta()).some(x=>x&&x.dirty)) icsInvia(); },60000);
+}
+
 /* ---------- Stato / persistenza ---------- */
 /* ---------- Multi-utente: ogni persona ha profilo, programma, dieta e pesi propri ---------- */
 const USRK='ironcoach_users_v1';
 function uKey(id){return 'ironcoach_u_'+id;}
 function loadUsersMeta(){
  try{const u=JSON.parse(localStorage.getItem(USRK)); if(u&&u.list&&u.list.length&&u.cur) return u;}catch(e){}
- // migrazione: il vecchio profilo unico diventa "Utente 1"
+ // migrazione: il vecchio profilo unico diventa "Utente 1" (senza ora di modifica: se il cloud ha dati, vincono quelli)
  let old={}; try{old=JSON.parse(localStorage.getItem(LS))||{}}catch(e){}
  const id='u1'; try{localStorage.setItem(uKey(id),JSON.stringify(old));}catch(e){}
  const meta={list:[{id,name:'Utente 1'}],cur:id}; try{localStorage.setItem(USRK,JSON.stringify(meta));}catch(e){}
  return meta;
 }
 let USERS=loadUsersMeta();
-function saveUsers(){try{localStorage.setItem(USRK,JSON.stringify(USERS));}catch(e){}}
+function saveUsers(){try{localStorage.setItem(USRK,JSON.stringify(USERS)); icSegna(USRK);}catch(e){}}
 function loadUserState(id){try{return JSON.parse(localStorage.getItem(uKey(id)))||{}}catch(e){return {}}}
 let state=loadUserState(USERS.cur);
-function save(){try{localStorage.setItem(uKey(USERS.cur),JSON.stringify(state));}catch(e){}}
+function save(){try{localStorage.setItem(uKey(USERS.cur),JSON.stringify(state)); icSegna(uKey(USERS.cur));}catch(e){}}
 function curUserName(){const u=USERS.list.find(x=>x.id===USERS.cur); return u?u.name:'';}
 function renderUserBar(){
  const sel=$('#userSel'); if(sel) sel.innerHTML=USERS.list.map(u=>`<option value="${u.id}"${u.id===USERS.cur?' selected':''}>${esc(u.name)}</option>`).join('');
@@ -2426,7 +2616,7 @@ function applyUser(){
 function switchUser(id){ if(id===USERS.cur)return; save(); USERS.cur=id; saveUsers(); state=loadUserState(id); applyUser(); go(state.profile?'scheda':'profilo'); }
 function newUser(name){ const id='u'+Date.now().toString(36); USERS.list.push({id,name:name||('Utente '+(USERS.list.length+1))}); save(); USERS.cur=id; saveUsers(); state={}; applyUser(); go('profilo'); }
 function renameUser(name){ const u=USERS.list.find(x=>x.id===USERS.cur); if(u&&name){u.name=name; saveUsers(); renderUserBar(); renderBadge();} }
-function deleteUser(){ if(USERS.list.length<=1){alert('Deve restare almeno un utente.');return;} if(!confirm('Elimino l\'utente «'+curUserName()+'» e tutti i suoi dati?'))return; try{localStorage.removeItem(uKey(USERS.cur));}catch(e){} USERS.list=USERS.list.filter(x=>x.id!==USERS.cur); USERS.cur=USERS.list[0].id; saveUsers(); state=loadUserState(USERS.cur); applyUser(); go(state.profile?'scheda':'profilo'); }
+function deleteUser(){ if(USERS.list.length<=1){alert('Deve restare almeno un utente.');return;} if(!confirm('Elimino l\'utente «'+curUserName()+'» e tutti i suoi dati?'))return; try{localStorage.removeItem(uKey(USERS.cur)); icSegna(uKey(USERS.cur));}catch(e){} USERS.list=USERS.list.filter(x=>x.id!==USERS.cur); USERS.cur=USERS.list[0].id; saveUsers(); state=loadUserState(USERS.cur); applyUser(); go(state.profile?'scheda':'profilo'); }
 
 /* ---------- Init chips attrezzi ---------- */
 const attrEl=$('#attrezzi');
@@ -2622,7 +2812,7 @@ $('#genBtn').addEventListener('click',()=>{
 });
 
 $('#resetBtn').addEventListener('click',()=>{
- if(confirm('Azzero profilo, scheda, dieta e registro peso di «'+curUserName()+'»?')){try{localStorage.removeItem(uKey(USERS.cur));}catch(e){} state={}; applyUser(); go('profilo');}
+ if(confirm('Azzero profilo, scheda, dieta e registro peso di «'+curUserName()+'»?')){try{localStorage.removeItem(uKey(USERS.cur)); icSegna(uKey(USERS.cur));}catch(e){} state={}; applyUser(); go('profilo');}
 });
 /* ---------- Gestione utenti ---------- */
 $('#userSel').addEventListener('change',function(){switchUser(this.value);});
@@ -3423,7 +3613,7 @@ $$('.tabbar button').forEach(b=>b.addEventListener('click',()=>go(b.dataset.tab)
 /* ---------- Archivio programmi ---------- */
 const GOALNAME={dimagrimento:'Dimagrimento',definizione:'Definizione',massa:'Massa',forza:'Forza',ricomposizione:'Ricomposizione',longevita:'Longevità'};
 function loadArchiveList(){try{return JSON.parse(localStorage.getItem('ironcoach_archive_v1'))||[]}catch(e){return []}}
-function saveArchiveList(a){try{localStorage.setItem('ironcoach_archive_v1',JSON.stringify(a))}catch(e){}}
+function saveArchiveList(a){try{localStorage.setItem('ironcoach_archive_v1',JSON.stringify(a)); icSegna('ironcoach_archive_v1');}catch(e){}}
 function saveArchive(){
  if(!state.profile){alert('Genera prima un programma dal Profilo.');return;}
  const g=GOALNAME[state.profile.obiettivo]||state.profile.obiettivo;
@@ -3755,6 +3945,7 @@ fillForm();
 if(state.profile){renderAll();}else{renderBadge();}
 $('#wDate').value=new Date().toISOString().slice(0,10);
 $('#ciDate').value=new Date().toISOString().slice(0,10);
+icsAvvio();
 </script>
 </body>
 </html>
